@@ -161,6 +161,8 @@ const STRINGS := {
 	"ui_roll": ["Roll die", "Хвърли зар", "Lancer le dé", "Würfeln"],
 	"ui_enemies": ["Enemies move", "Враговете мърдат", "Ennemis bougent", "Gegner ziehen"],
 	"ui_bag": ["Bag", "Раница", "Sac", "Tasche"],
+	"ui_log": ["Log", "Дневник", "Journal", "Protokoll"],
+	"ui_hero_lv": ["Level %d", "Ниво %d", "Niveau %d", "Stufe %d"],
 	"ui_inventory": ["Inventory", "Инвентар", "Inventaire", "Inventar"],
 	"ui_items": ["Items", "Предмети", "Objets", "Gegenstände"],
 	"ui_quest": ["Quest", "Куест", "Quête", "Quest"],
@@ -482,6 +484,31 @@ const LEVEL_BUFFS := {5: "ironskin", 8: "stride", 10: "secondw", 12: "luckyroll"
 
 enum S { MENU, SLOTS, CLASS, SETTINGS, PLAYING, INVENTORY }
 
+# ---- PC (landscape) layout ----
+# On desktop the game runs in a 1280x720 landscape canvas: the board sits in the
+# middle, hero/buffs/quest on the left, die/ability/bag/log on the right.
+# Menus and pop-ups keep their phone layout, scaled into a centred column.
+# Run with `-- --mobile` to force the phone layout on a PC.
+const PC_W := 1280
+const PC_H := 720
+const PC_TILE := 32
+const PC_BOARD_POS := Vector2(320, 44)   # top-left of the board on screen
+const PC_COL_W := 268.0
+var is_pc := false
+var game_layer: CanvasLayer
+var pc_hero_sprite: TextureRect
+var pc_class_label: Label
+var pc_xp_fill: ColorRect
+var pc_xp_label: Label
+var pc_hp_fill: ColorRect
+var pc_buffs_box: VBoxContainer
+var pc_buffs_title: Label
+var pc_quest_title: Label
+var pc_quest_body: Label
+var pc_log_title: Label
+var pc_log: RichTextLabel
+var pc_bag_slots: Array = []     # [{root, icon}] x BAG_MAX
+
 # ---- Game state ----
 var state := S.MENU
 var locale := "en"
@@ -644,6 +671,9 @@ var class_desc_labels: Array = []
 
 func _ready() -> void:
 	randomize()
+	is_pc = OS.has_feature("pc") and not ("--mobile" in OS.get_cmdline_user_args())
+	if is_pc:
+		_setup_pc_window()
 	_load_settings()
 	_build_ui()
 	_build_audio()
@@ -680,6 +710,13 @@ func _check_version_wipe() -> void:
 func _build_ui() -> void:
 	var layer := CanvasLayer.new()
 	add_child(layer)
+	game_layer = layer
+	if is_pc:
+		# game HUD gets its own unscaled layer; `layer` keeps the phone-sized screens
+		game_layer = CanvasLayer.new()
+		game_layer.layer = 1
+		layer.layer = 2
+		add_child(game_layer)
 
 	# Handjet pixel font (covers Latin + Cyrillic + accents consistently)
 	var base_font: FontFile = load("res://fonts/Handjet.ttf")
@@ -695,8 +732,18 @@ func _build_ui() -> void:
 	game_ui.set_anchors_preset(Control.PRESET_FULL_RECT)
 	game_ui.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	game_ui.theme = ui_theme
-	layer.add_child(game_ui)
+	game_layer.add_child(game_ui)
 
+	if is_pc:
+		_build_pc_game_ui()
+	else:
+		_build_phone_game_ui()
+	_build_screens(layer)
+	if is_pc:
+		_fit_phone_layer(layer)
+
+
+func _build_phone_game_ui() -> void:
 	# top HUD — icons in a row, Floor on the right
 	_make_icon(game_ui, Vector2(16, 30), "heart", 4)
 	hp_label = _make_label(game_ui, Vector2(54, 24), Vector2(140, 46), 28, C_RED)
@@ -759,6 +806,8 @@ func _build_ui() -> void:
 
 	_layout_bottom()
 
+
+func _build_screens(layer: CanvasLayer) -> void:
 	# ---- Main menu screen ----
 	menu_ui = Control.new()
 	menu_ui.set_anchors_preset(Control.PRESET_FULL_RECT)
@@ -1305,7 +1354,16 @@ func _style_button(b: Button, kind := "primary") -> void:
 	b.add_theme_color_override("font_disabled_color", Color8(140, 128, 104))
 
 
+var _tex_cache: Dictionary = {}
+
 func _sprite_texture(sprite_name: String, px: int) -> ImageTexture:
+	var key := "%s@%d" % [sprite_name, px]
+	if not _tex_cache.has(key):
+		_tex_cache[key] = _build_sprite_texture(sprite_name, px)
+	return _tex_cache[key]
+
+
+func _build_sprite_texture(sprite_name: String, px: int) -> ImageTexture:
 	var map: Array = SPRITES[sprite_name]
 	var rows := map.size()
 	var cols: int = map[0].length()
@@ -1344,6 +1402,357 @@ func _make_icon(parent: Control, pos: Vector2, sprite_name: String, px: int) -> 
 
 
 # =====================================================================
+#  PC (landscape) layout
+# =====================================================================
+func _setup_pc_window() -> void:
+	var win := get_window()
+	win.content_scale_size = Vector2i(PC_W, PC_H)
+	if win.mode != Window.MODE_WINDOWED:
+		return
+	var scr := DisplayServer.screen_get_usable_rect(win.current_screen).size
+	var f := maxf(minf(scr.x * 0.85 / PC_W, scr.y * 0.85 / PC_H), 0.5)
+	win.size = Vector2i(int(PC_W * f), int(PC_H * f))
+	win.move_to_center()
+
+
+func _pc_board_scale() -> float:
+	return float(PC_TILE) / TILE
+
+
+func _pc_panel(parent: Control, pos: Vector2, sz: Vector2, border := Color8(106, 90, 68)) -> Panel:
+	var p := Panel.new()
+	p.position = pos
+	p.size = sz
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color8(42, 36, 32)
+	sb.set_border_width_all(2)
+	sb.border_color = border
+	sb.set_corner_radius_all(6)
+	p.add_theme_stylebox_override("panel", sb)
+	p.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	parent.add_child(p)
+	return p
+
+
+# Small keycap ("Space", "Q", ...) pinned to the right edge of a button.
+func _pc_key_badge(parent: Control, key: String) -> void:
+	var l := Label.new()
+	l.text = key
+	l.add_theme_font_size_override("font_size", 16)
+	l.add_theme_color_override("font_color", C_CREAM)
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color8(58, 50, 42)
+	sb.border_color = Color8(138, 122, 94)
+	sb.set_border_width_all(1)
+	sb.border_width_bottom = 3
+	sb.set_corner_radius_all(4)
+	sb.content_margin_left = 6
+	sb.content_margin_right = 6
+	sb.content_margin_bottom = 1
+	l.add_theme_stylebox_override("normal", sb)
+	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	parent.add_child(l)
+	l.set_anchors_and_offsets_preset(Control.PRESET_CENTER_RIGHT, Control.PRESET_MODE_MINSIZE, 10)
+
+
+func _build_pc_game_ui() -> void:
+	ability_icon_tex = {
+		"knight": _sprite_texture("shield", 3),
+		"mage": _sprite_texture("fire", 3),
+		"ranger": _sprite_texture("pick", 3),
+	}
+	var cw := PC_COL_W
+	var lx := 24.0
+	var rx := PC_W - 24.0 - cw
+
+	# ---- left: hero card ----
+	var hero := _pc_panel(game_ui, Vector2(lx, 24), Vector2(cw, 190))
+	pc_hero_sprite = TextureRect.new()
+	pc_hero_sprite.position = Vector2(14, 16)
+	pc_hero_sprite.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	pc_hero_sprite.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hero.add_child(pc_hero_sprite)
+	pc_class_label = _make_label(hero, Vector2(90, 10), Vector2(170, 34), 30, C_ACCENT)
+	level_label = _make_label(hero, Vector2(90, 42), Vector2(170, 28), 24, C_CREAM)
+	_make_rect(hero, Vector2(90, 76), Vector2(160, 8), Color8(42, 42, 64))
+	pc_xp_fill = _make_rect(hero, Vector2(90, 76), Vector2(0, 8), Color8(138, 106, 208))
+	pc_xp_label = _make_label(hero, Vector2(90, 86), Vector2(170, 22), 17, C_MUTED)
+	_make_icon(hero, Vector2(14, 118), "heart", 3)
+	hp_label = _make_label(hero, Vector2(46, 110), Vector2(76, 40), 28, Color8(224, 86, 106))
+	hp_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_make_rect(hero, Vector2(124, 124), Vector2(128, 12), Color8(58, 34, 34))
+	pc_hp_fill = _make_rect(hero, Vector2(124, 124), Vector2(128, 12), C_RED)
+	_make_icon(hero, Vector2(14, 150), "coin", 3)
+	gold_label = _make_label(hero, Vector2(46, 142), Vector2(120, 40), 28, C_GOLD)
+	gold_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+
+	# ---- left: buffs ----
+	var buffs := _pc_panel(game_ui, Vector2(lx, 228), Vector2(cw, 200))
+	pc_buffs_title = _make_label(buffs, Vector2(14, 8), Vector2(cw - 28, 28), 20, C_MUTED)
+	pc_buffs_box = VBoxContainer.new()
+	pc_buffs_box.position = Vector2(14, 40)
+	pc_buffs_box.size = Vector2(cw - 28, 152)
+	pc_buffs_box.add_theme_constant_override("separation", 4)
+	pc_buffs_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	buffs.add_child(pc_buffs_box)
+
+	# ---- left: quest ----
+	var quest := _pc_panel(game_ui, Vector2(lx, 442), Vector2(cw, 254), Color8(201, 162, 39))
+	pc_quest_title = _make_label(quest, Vector2(14, 8), Vector2(cw - 28, 28), 20, C_MUTED)
+	pc_quest_body = _make_label(quest, Vector2(14, 40), Vector2(cw - 28, 206), 19, C_CREAM)
+	pc_quest_body.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	pc_quest_body.vertical_alignment = VERTICAL_ALIGNMENT_TOP
+	pc_quest_body.clip_text = true
+
+	# ---- centre: floor title + settings, board is drawn by _draw() ----
+	floor_label = _make_label(game_ui, Vector2(PC_BOARD_POS.x, 4), Vector2(PC_TILE * COLS, 36), 30, C_ACCENT)
+	floor_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	floor_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	settings_ingame_btn = _make_button(game_ui, "", Vector2(PC_BOARD_POS.x, 6), Vector2(170, 32), "tertiary")
+	settings_ingame_btn.add_theme_font_size_override("font_size", 20)
+	settings_ingame_btn.pressed.connect(_open_ingame_settings)
+	_pc_key_badge(settings_ingame_btn, "Esc")
+
+	# ---- right: die, roll, ability ----
+	roll_result_label = _make_label(game_ui, Vector2(rx + 124, 40), Vector2(cw - 124, 84), 22, C_CREAM)
+	roll_result_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	roll_result_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	roll_result_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	roll_button = _make_button(game_ui, "", Vector2(rx, 136), Vector2(cw, 64), "primary")
+	roll_button.add_theme_font_size_override("font_size", 30)
+	roll_button.pressed.connect(_on_roll)
+	_pc_key_badge(roll_button, "Space")
+	ability_button = _make_button(game_ui, "", Vector2(rx, 214), Vector2(cw, 60), "primary")
+	ability_button.add_theme_font_size_override("font_size", 20)
+	ability_button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	ability_button.clip_text = true
+	ability_button.pressed.connect(_on_ability)
+	_pc_key_badge(ability_button, "Q")
+
+	# ---- right: bag (click a slot or press 1-0) ----
+	var bag := _pc_panel(game_ui, Vector2(rx, 288), Vector2(cw, 156))
+	inv_btn = _make_button(bag, "", Vector2(8, 8), Vector2(cw - 16, 36), "tertiary")
+	inv_btn.icon = _sprite_texture("bag", 3)
+	inv_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	inv_btn.add_theme_font_size_override("font_size", 20)
+	inv_btn.pressed.connect(_show_inventory)
+	_pc_key_badge(inv_btn, "I")
+	pc_bag_slots = []
+	for i in BAG_MAX:
+		var b := Button.new()
+		b.position = Vector2(8 + (i % 5) * 51, 52 + int(i / 5.0) * 50)
+		b.size = Vector2(48, 46)
+		_style_button(b, "secondary")
+		b.focus_mode = Control.FOCUS_NONE
+		b.pressed.connect(_use_bag_item.bind(i))
+		bag.add_child(b)
+		var ic := TextureRect.new()
+		ic.position = Vector2(8, 7)
+		ic.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+		ic.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		b.add_child(ic)
+		var num := _make_label(b, Vector2(3, -1), Vector2(16, 16), 14, C_MUTED)
+		num.text = str((i + 1) % 10)
+		num.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		pc_bag_slots.append({"root": b, "icon": ic})
+	# the phone "Items" button is not shown on PC (the bag grid replaces it)
+	items_btn = _make_button(game_ui, "", Vector2.ZERO, Vector2(10, 10))
+	items_btn.visible = false
+
+	# ---- right: log ----
+	log_panel = _pc_panel(game_ui, Vector2(rx, 458), Vector2(cw, 238))
+	pc_log_title = _make_label(log_panel, Vector2(14, 8), Vector2(cw - 28, 28), 20, C_MUTED)
+	log_label = _make_label(log_panel, Vector2.ZERO, Vector2(10, 10), 10, C_CREAM)
+	log_label.visible = false
+	pc_log = RichTextLabel.new()
+	pc_log.position = Vector2(14, 40)
+	pc_log.size = Vector2(cw - 28, 190)
+	pc_log.bbcode_enabled = true
+	pc_log.scroll_active = false
+	pc_log.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	pc_log.add_theme_font_size_override("normal_font_size", 19)
+	pc_log.add_theme_color_override("default_color", C_MUTED)
+	log_panel.add_child(pc_log)
+
+	for b in [roll_button, ability_button, inv_btn, settings_ingame_btn]:
+		b.focus_mode = Control.FOCUS_NONE
+
+	# Board: the phone-space drawing is scaled/moved into the centre column.
+	var s := _pc_board_scale()
+	scale = Vector2(s, s)
+	position = PC_BOARD_POS - Vector2(GRID_LEFT, GRID_TOP) * s
+	die_pos = (Vector2(rx + 60, 86) - position) / s
+
+
+# Phone-sized screens and pop-ups (720x1280) are shrunk into a centred column.
+func _fit_phone_layer(layer: CanvasLayer) -> void:
+	var s := float(PC_H) / 1280.0
+	layer.scale = Vector2(s, s)
+	layer.offset = Vector2((PC_W - SCREEN_W * s) / 2.0, 0)
+	for c in layer.get_children():
+		if not (c is Control):
+			continue
+		var ctl: Control = c
+		ctl.set_anchors_preset(Control.PRESET_TOP_LEFT)
+		ctl.position = Vector2.ZERO
+		ctl.size = Vector2(SCREEN_W, 1280)
+		# full-screen dimmers must still cover the whole landscape window
+		for d in ctl.get_children():
+			if d is ColorRect and d.anchor_right == 1.0 and d.anchor_bottom == 1.0:
+				var dim: ColorRect = d
+				dim.set_anchors_preset(Control.PRESET_TOP_LEFT)
+				dim.position = Vector2(-2000, -200)
+				dim.size = Vector2(SCREEN_W + 4000, 1680)
+	# the left/right swap only exists for the phone's bottom bar
+	swap_btn.visible = false
+	howto_btn.position.y = swap_btn.position.y
+
+
+func _refresh_pc() -> void:
+	if not is_pc or player.is_empty() or pc_hero_sprite == null:
+		return
+	pc_hero_sprite.texture = _sprite_texture(hero_class, 5)
+	pc_class_label.text = t("cls_%s_name" % hero_class)
+	level_label.text = t("ui_hero_lv") % hero_level
+	var need := _xp_needed()
+	pc_xp_fill.size.x = 160.0 * clampf(float(hero_xp) / maxf(need, 1), 0.0, 1.0)
+	pc_xp_label.text = t("inv_xp") % [hero_xp, need]
+	pc_hp_fill.size.x = 128.0 * clampf(float(player.hp) / maxf(player.max_hp, 1), 0.0, 1.0)
+
+	# buffs: one row each, gold = permanent, cyan = temporary
+	pc_buffs_title.text = t("ui_buffs")
+	for c in pc_buffs_box.get_children():
+		c.queue_free()
+	var ids: Array = perm_buffs.keys()
+	ids.append_array(temp_buffs.keys())
+	if ids.is_empty():
+		var none := Label.new()
+		none.text = t("ui_no_buffs")
+		none.add_theme_font_size_override("font_size", 18)
+		none.add_theme_color_override("font_color", C_MUTED)
+		pc_buffs_box.add_child(none)
+	var shown: Array = ids if ids.size() <= 5 else ids.slice(0, 4)
+	for id in shown:
+		var b: Dictionary = BUFFS[id]
+		var perm := bool(b["perm"])
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 8)
+		row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var ic := TextureRect.new()
+		ic.texture = _sprite_texture(String(b["i"]), 3)
+		ic.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+		ic.stretch_mode = TextureRect.STRETCH_KEEP_CENTERED
+		ic.custom_minimum_size = Vector2(24, 26)
+		row.add_child(ic)
+		var nm := Label.new()
+		var stacks := buff_stacks(id)
+		if perm:
+			nm.text = _buff_name(id) + ((" x%d" % stacks) if stacks > 1 else "")
+		else:
+			var unit := String(b.get("u", "f"))
+			nm.text = _buff_name(id) + " · " + (t("buff_left_u") if unit == "u" else t("buff_left_" + unit) % stacks)
+		nm.add_theme_font_size_override("font_size", 18)
+		nm.add_theme_color_override("font_color", C_ACCENT if perm else Color8(94, 200, 224))
+		nm.clip_text = true
+		nm.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(nm)
+		pc_buffs_box.add_child(row)
+	if ids.size() > 5:
+		var more := Label.new()
+		more.text = "+%d" % (ids.size() - 4)
+		more.add_theme_font_size_override("font_size", 18)
+		more.add_theme_color_override("font_color", C_MUTED)
+		pc_buffs_box.add_child(more)
+
+	# quest
+	pc_quest_title.text = t("ui_quest")
+	if active_quest.is_empty():
+		pc_quest_body.text = t("inv_no_quest")
+	else:
+		pc_quest_body.text = _quest_desc(active_quest) + "\n" + (t("quest_deadline") % int(active_quest["deadline"])) \
+			+ "\n\n" + _quest_reward_text(active_quest) \
+			+ "\n" + _quest_penalty_text(active_quest)
+
+	# bag
+	inv_btn.text = t("ui_bag") + "  %d/%d" % [bag_items.size(), BAG_MAX]
+	for i in BAG_MAX:
+		var s: Dictionary = pc_bag_slots[i]
+		var btn: Button = s["root"]
+		if i < bag_items.size():
+			var id: String = bag_items[i]
+			s["icon"].texture = _sprite_texture(id, 4)
+			s["icon"].visible = true
+			btn.disabled = false
+			btn.tooltip_text = _item_name(id) + "\n" + _item_desc(id)
+		else:
+			s["icon"].visible = false
+			btn.disabled = true
+			btn.tooltip_text = ""
+
+	pc_log_title.text = t("ui_log")
+	_render_pc_log()
+
+
+func _render_pc_log() -> void:
+	if pc_log == null:
+		return
+	var txt := ""
+	for i in log_lines.size():
+		var line := log_lines[i].replace("[", "[lb]")
+		txt += ("[color=#e8dfc8]%s[/color]" % line) if i == 0 else line
+		txt += "\n"
+	pc_log.text = txt
+
+
+func _pc_digit(k: int) -> int:
+	if k >= KEY_1 and k <= KEY_9:
+		return k - KEY_1
+	if k == KEY_0:
+		return 9
+	if k >= KEY_KP_1 and k <= KEY_KP_9:
+		return k - KEY_KP_1
+	if k == KEY_KP_0:
+		return 9
+	return -1
+
+
+func _pc_key(k: int) -> void:
+	if tutorial_ui.visible or levelup_ui.visible or shop_ui.visible or death_ui.visible:
+		return
+	if items_ui.visible:
+		if k == KEY_ESCAPE:
+			items_ui.visible = false
+			queue_redraw()
+		return
+	match state:
+		S.PLAYING:
+			if game_over or spinning:
+				return
+			match k:
+				KEY_SPACE, KEY_ENTER, KEY_KP_ENTER:
+					if not roll_button.disabled:
+						_on_roll()
+				KEY_Q:
+					if ability_button.visible and not ability_button.disabled:
+						_on_ability()
+				KEY_I:
+					_show_inventory()
+				KEY_ESCAPE:
+					_open_ingame_settings()
+				_:
+					var idx := _pc_digit(k)
+					if idx >= 0:
+						_use_bag_item(idx)
+		S.INVENTORY:
+			if k == KEY_ESCAPE or k == KEY_I:
+				_sfx("button")
+				_show_game()
+		S.SETTINGS:
+			if k == KEY_ESCAPE:
+				_settings_back()
+
+
+# =====================================================================
 #  Screens / navigation
 # =====================================================================
 func _set_screen(s: int) -> void:
@@ -1354,6 +1763,8 @@ func _set_screen(s: int) -> void:
 	settings_ui.visible = (s == S.SETTINGS)
 	inventory_ui.visible = (s == S.INVENTORY)
 	game_ui.visible = (s == S.PLAYING)
+	if s == S.PLAYING:
+		_refresh_pc()
 	queue_redraw()
 
 
@@ -1400,6 +1811,8 @@ func _toggle_swap() -> void:
 
 
 func _layout_bottom() -> void:
+	if is_pc:
+		return   # PC layout is fixed (see _build_pc_game_ui)
 	var narrow_x := 504.0 if layout_swapped else 20.0
 	var wide_x := 20.0 if layout_swapped else 236.0
 	ability_button.position = Vector2(20, 858)
@@ -2014,6 +2427,7 @@ func _update_items_button() -> void:
 	items_btn.disabled = bag_items.is_empty()
 	if not bag_items.is_empty():
 		items_btn.icon = _sprite_texture(String(bag_items[0]), 5)
+	_refresh_pc()
 
 
 func _open_items() -> void:
@@ -3004,6 +3418,9 @@ func _max_steps(from: Vector2i, d: Vector2i, n: int) -> int:
 #  Input — pick a destination option
 # =====================================================================
 func _unhandled_input(event: InputEvent) -> void:
+	if is_pc and event is InputEventKey and event.pressed and not event.echo:
+		_pc_key(event.keycode)
+		return
 	if state != S.PLAYING or game_over or spinning:
 		return
 	var sp = null
@@ -3335,10 +3752,16 @@ func update_hud() -> void:
 	gold_label.text = "%d" % player.gold
 	level_label.text = "%d" % hero_level
 	floor_label.text = t("hud_level") % level
+	_refresh_pc()
 
 
 func add_log(msg: String) -> void:
 	log_label.text = msg  # only the most recent event
+	if is_pc:   # the PC log panel keeps a short history, newest first
+		log_lines.push_front(msg)
+		if log_lines.size() > 8:
+			log_lines.resize(8)
+		_render_pc_log()
 
 
 # =====================================================================
@@ -3364,19 +3787,24 @@ func _draw_sprite(sprite_name: String, ctr: Vector2) -> void:
 
 
 func _draw_background() -> void:
-	var w := SCREEN_W
-	var h := 1280
-	draw_rect(Rect2(0, 0, w, h), C_BG, true)
+	# area to cover, in this node's (phone-space) coordinates
+	var area := Rect2(0, 0, SCREEN_W, 1280)
+	if is_pc:
+		area = Rect2(-position / scale.x, Vector2(PC_W, PC_H) / scale.x)
+	draw_rect(area, C_BG, true)
 	var bw := 48
 	var bh := 24
-	var rows := int(h / bh) + 1
-	var cols := int(w / bw) + 2
-	for row in range(rows):
+	var x0 := floorf(area.position.x / bw) * bw
+	var r0 := int(floorf(area.position.y / bh))
+	var rows := int(area.size.y / bh) + 2
+	var cols := int(area.size.x / bw) + 2
+	for ri in range(rows):
+		var row := r0 + ri
 		var y := row * bh
-		var off := (bw / 2) if (row % 2 == 1) else 0
-		draw_line(Vector2(0, y), Vector2(w, y), C_BG_LO, 1.0)
+		var off := (bw / 2) if (posmod(row, 2) == 1) else 0
+		draw_line(Vector2(area.position.x, y), Vector2(area.end.x, y), C_BG_LO, 1.0)
 		for col in range(-1, cols):
-			var x := col * bw + off
+			var x := x0 + col * bw + off
 			draw_line(Vector2(x, y), Vector2(x, y + bh), C_BG_LO, 1.0)
 			draw_line(Vector2(x + 1, y + 1), Vector2(x + bw - 1, y + 1), C_BG_HI, 1.0)
 
